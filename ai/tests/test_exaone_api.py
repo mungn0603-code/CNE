@@ -291,3 +291,64 @@ def test_all_keys_exhausted_is_quota_error():
     with pytest.raises(LLMQuotaError):
         c.chat_text("s", "u")
     assert c.health()["error"] == "하루 호출 한도 소진"
+
+
+def test_concurrent_key_rotation_does_not_skip_keys_and_allows_parallel_io():
+    """동시 요청이 같은 키(k1)에서 한도 소진을 겪어도 k2를 건너뛰어 k3로 가지 않고, 네트워크 I/O 중 락을 잡지 않는다."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = 4
+    barrier = threading.Barrier(workers, timeout=5)
+    seen_keys: list[str] = []
+    seen_lock = threading.Lock()
+
+    def handler(req: httpx.Request):
+        key = req.headers["authorization"].split()[-1]
+        with seen_lock:
+            seen_keys.append(key)
+        if key == "k1":
+            # 모든 스레드가 동시에 k1 요청 안에 들어와야 통과 — 락을 I/O 중 잡고 있으면 여기서 타임아웃된다
+            barrier.wait()
+            return httpx.Response(429, headers={"x-day-rate-limit": "100", "x-day-rate-limit-remaining": "0"})
+        return ok(f'{{"key": "{key}"}}')
+
+    c = client(handler, Settings(exaone_api_key="k1,k2,k3", llm_timeout_s=10))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        results = list(ex.map(lambda _: c.chat_json("s", "u", {"type": "object"}), range(workers)))
+    assert all(r == {"key": "k2"} for r in results)
+    assert "k3" not in seen_keys
+    assert c.health()["key"] == "2/3"
+
+
+def test_concurrent_retries_and_schema_fallback_thread_safe():
+    """동시 503 재시도와 스키마 거절(400) · health 스냅샷이 경쟁 상태 없이 정확히 집계된다."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = 6
+    state_lock = threading.Lock()
+    retried_once = 0
+
+    def handler(req: httpx.Request):
+        nonlocal retried_once
+        body = json.loads(req.content)
+        if "response_format" in body:
+            return httpx.Response(400, json={"result_code": 400})
+        with state_lock:
+            if retried_once < workers:
+                retried_once += 1
+                return httpx.Response(503)
+        return ok('{"ok": true}')
+
+    c = client(handler, Settings(exaone_api_key=KEY, llm_timeout_s=10))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(c.chat_json, "s", "u", {"type": "object"}) for _ in range(workers)]
+        for _ in range(workers):
+            h = c.health()
+            assert h["backend"] == "exaone_api"
+        results = [f.result() for f in futs]
+    assert all(r == {"ok": True} for r in results)
+    assert c.retries == workers
+    assert c._schema_ok is False
+

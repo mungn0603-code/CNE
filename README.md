@@ -113,6 +113,18 @@ python scripts/run_dev.py --no-llm      # ai · backend · frontend를 한 번�
 - 더미 메일이 채워진 시연 화면은 [backend README의 시연 데이터](backend/README.md#시연-데이터)로 만듭니다.
 - 각 서비스를 따로 띄우거나 테스트하는 방법은 서비스별 README에 있습니다.
 
+### Docker Compose로 한 번에 실행
+
+Python · Node.js를 따로 설치하지 않고 Docker만으로 `ai` · `backend` · `frontend`(Caddy)를 한 번에 띄울 수 있습니다(`docker-compose.yml`).
+
+```bash
+cp .env.example .env                    # EXAONE_API_KEY 등을 채웁니다(선택)
+docker compose up --build               # http://localhost:8080 으로 접속
+```
+
+- 엑사원 키 없이 로컬 UI · 백엔드 흐름만 확인하려면 `LLM_ENABLED=false docker compose up --build`로 실행합니다.
+- SQLite DB는 `backend_data` 볼륨(`/data/ax.db`)에 유지되며, `frontend`는 `VITE_API_MODE=http`로 빌드되어 `/api`를 `backend`로 프록시합니다.
+
 ### 환경 변수
 
 루트 `.env` 하나를 `run_dev.py`가 세 서비스에 넘깁니다. 코드가 읽는 변수는 모두 `.env.example`에 있어야 하고, 빠지면 CI가 막습니다(INF-4). 필수는 비어 있으면 서비스가 뜨지 않거나 그 기능이 동작하지 않는 값입니다.

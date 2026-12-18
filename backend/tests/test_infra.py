@@ -76,3 +76,55 @@ def test_no_request_id_outside_request():
 
 def test_app_returns_request_id(client):
     assert client.get("/health").headers["X-Request-ID"]
+
+
+def test_sqlite_pragmas_file_and_memory(tmp_path):
+    from sqlalchemy import text
+
+    from app.core.db import make_engine
+
+    file_eng = make_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    try:
+        with file_eng.connect() as conn:
+            assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+            assert conn.execute(text("PRAGMA busy_timeout")).scalar() == 5000
+            assert conn.execute(text("PRAGMA journal_mode")).scalar().lower() == "wal"
+    finally:
+        file_eng.dispose()
+
+    mem_eng = make_engine("sqlite:///:memory:")
+    try:
+        with mem_eng.connect() as conn:
+            assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+            assert conn.execute(text("PRAGMA busy_timeout")).scalar() == 5000
+            assert conn.execute(text("PRAGMA journal_mode")).scalar().lower() == "memory"
+    finally:
+        mem_eng.dispose()
+
+
+def test_unhandled_exception_returns_structured_500_without_leaking_details(caplog):
+    from app.core.db import get_db
+    from app.main import app
+
+    def _boom():
+        raise RuntimeError("secret-db-detail")
+
+    err_log = logging.getLogger("app.error")
+    caplog.set_level(logging.ERROR, logger="app.error")
+    err_log.addHandler(caplog.handler)
+    app.dependency_overrides[get_db] = _boom
+    try:
+        r = TestClient(app, raise_server_exceptions=False).get(
+            "/api/accounts?secret=do-not-log", headers={"X-Request-ID": "be-err-500"}
+        )
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        err_log.removeHandler(caplog.handler)
+
+    assert r.status_code == 500
+    assert r.headers["X-Request-ID"] == "be-err-500"
+    assert r.json() == {"detail": "Internal server error", "request_id": "be-err-500"}
+    assert "secret-db-detail" not in r.text
+    assert "do-not-log" not in caplog.text
+    assert any("Unhandled error" in rec.getMessage() for rec in caplog.records)
+

@@ -17,6 +17,7 @@ __pycache__/
 # 노드
 node_modules/
 dist/
+*.tsbuildinfo
 # 실제 메일함 캡처 (실명 · 개인 메일 주소 포함, 로컬에만 둔다)
 docs/20_frontend/ui_reference/gmail_image.png
 docs/20_frontend/ui_reference/outlook_image.png

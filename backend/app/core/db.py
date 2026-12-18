@@ -18,8 +18,9 @@ class Base(DeclarativeBase):
 
 
 def make_engine(url: str) -> Engine:
+    is_memory = url in ("sqlite://", "sqlite:///:memory:") or ":memory:" in url
     kwargs: dict = {"connect_args": {"check_same_thread": False}}  # FastAPI 스레드풀 · 스케줄러가 같이 쓴다
-    if url in ("sqlite://", "sqlite:///:memory:"):
+    if is_memory:
         kwargs["poolclass"] = StaticPool  # 메모리 DB는 연결 하나를 같이 써야 테이블이 보인다(테스트용)
     engine = create_engine(url, **kwargs)
 
@@ -27,6 +28,9 @@ def make_engine(url: str) -> Engine:
     def _sqlite_pragmas(dbapi_conn, _):
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA foreign_keys=ON")  # SQLite는 기본으로 외래 키 검사를 끈다
+        cur.execute("PRAGMA busy_timeout=5000")  # 동시 쓰기 시 바로 잠금 오류를 내지 않고 5초 대기한다
+        if not is_memory:
+            cur.execute("PRAGMA journal_mode=WAL")  # 파일 DB는 읽기 · 쓰기 동시성 확보를 위해 WAL 모드를 켠다
         cur.close()
 
     return engine

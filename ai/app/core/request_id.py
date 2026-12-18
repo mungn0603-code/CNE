@@ -48,6 +48,7 @@ def install(app: FastAPI) -> None:
     async def _request_id(request: Request, call_next):
         incoming = request.headers.get(HEADER, "")
         rid = incoming if _VALID.fullmatch(incoming) else uuid.uuid4().hex
+        request.state.request_id = rid
         token = request_id_var.set(rid)
         start = time.perf_counter()
         status = 500

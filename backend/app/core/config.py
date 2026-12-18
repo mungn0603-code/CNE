@@ -28,6 +28,8 @@ class Settings:
     auth_mode: str = "header"
     # session 모드에서 GET /api/session/demo로 이 사용자(시연 더미 메일)에 붙는다. 비면 그 경로는 404
     demo_share_user_id: int = 0
+    # session 모드에서 IP당 1분 동안 새로 만들 수 있는 익명 세션(User) 상한. 0이면 제한 없음, 비우면 30
+    session_create_rate_limit: int = 30
     demo_tools: bool = False  # 시연 도구(시간 이동, BE-14 · BE-D23). APP_MODE와 관계없이 이 값만 본다. app/api/demo.py
 
 
@@ -42,11 +44,11 @@ def _seconds(raw: str) -> float:
         return float("nan")
 
 
-def _int(raw: str) -> int:
-    """비면 0(끔), 숫자가 아니면 -1(check_settings가 잡는다)."""
+def _int(raw: str, default: int = 0) -> int:
+    """비면 default, 숫자가 아니면 -1(check_settings가 잡는다)."""
     raw = raw.split("#")[0].strip()
     if not raw:
-        return 0
+        return default
     return int(raw) if raw.isdigit() else -1
 
 
@@ -65,6 +67,7 @@ def get_settings() -> Settings:
         demo_tools=env.get("DEMO_TOOLS", "").strip().lower() in ("1", "on", "true"),
         auth_mode=env.get("AUTH_MODE", "").strip().lower() or Settings.auth_mode,
         demo_share_user_id=_int(env.get("DEMO_SHARE_USER_ID", "")),
+        session_create_rate_limit=_int(env.get("SESSION_CREATE_RATE_LIMIT", ""), Settings.session_create_rate_limit),
     )
 
 
@@ -93,6 +96,8 @@ def check_settings(s: Settings | None = None) -> list[str]:
         errors.append(f"AUTH_MODE={s.auth_mode!r}: {' | '.join(AUTH_MODES)} 중 하나여야 한다(비우면 header)")
     if s.demo_share_user_id < 0:
         errors.append("DEMO_SHARE_USER_ID: 사용자 번호(숫자)여야 한다(비우면 끔)")
+    if s.session_create_rate_limit < 0:
+        errors.append("SESSION_CREATE_RATE_LIMIT: 0 이상 숫자여야 한다(0이면 끔, 비우면 30)")
     if s.mail_source not in MAIL_SOURCES:
         errors.append(f"MAIL_SOURCE={s.mail_source!r}: {' | '.join(MAIL_SOURCES)} 중 하나여야 한다")
     # 지금은 SQLite만 쓴다. 배포 방식(INF-11)이 정해지면 이 검사와 기본값이 바뀔 수 있다

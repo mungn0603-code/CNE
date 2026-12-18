@@ -7,9 +7,12 @@
   주소를 아는 사람은 모두 그 사용자로 들어오므로 시연 사용자에 실제 메일을 연결하지 않는다.
 쿠키를 지우거나 다른 브라우저로 들어오면 새 사용자다(메일을 다시 연결한다). 계정 로그인은 BE-6 이후.
 """
+from collections import deque
 import secrets
+import threading
+import time
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -21,6 +24,47 @@ from app.models import User, WebSession
 
 router = APIRouter(prefix="/api")
 MAX_AGE = 60 * 60 * 24 * 180  # 180일. 지나면 새 사용자(메일 다시 연결)
+RATE_WINDOW_S = 60.0
+_rate_lock = threading.Lock()
+_create_hits: dict[str, deque[float]] = {}
+
+
+def reset_rate_limit() -> None:
+    """테스트 격리용: 익명 세션 생성 속도 제한 기록을 비운다."""
+    with _rate_lock:
+        _create_hits.clear()
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if xff:
+        return xff
+    return request.client.host if request.client else "unknown"
+
+
+def _check_create_rate_limit(request: Request, *, now: float | None = None) -> None:
+    limit = get_settings().session_create_rate_limit
+    if limit <= 0:
+        return
+    ip = _client_ip(request)
+    ts = time.monotonic() if now is None else now
+    cutoff = ts - RATE_WINDOW_S
+    with _rate_lock:
+        if len(_create_hits) > 1024:
+            stale = [k for k, q in _create_hits.items() if not q or q[-1] <= cutoff]
+            for k in stale:
+                del _create_hits[k]
+        q = _create_hits.setdefault(ip, deque())
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if len(q) >= limit:
+            retry_after = max(1, int(RATE_WINDOW_S - (ts - q[0])) + 1)
+            raise HTTPException(
+                429,
+                "세션 생성 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        q.append(ts)
 
 
 class SessionView(BaseModel):
@@ -38,13 +82,14 @@ def _set_cookie(response: Response, db: Session, user_id: int) -> None:
 
 
 @router.post("/session", response_model=SessionView)
-def start_session(response: Response, cne_session: str | None = Cookie(default=None),
+def start_session(request: Request, response: Response, cne_session: str | None = Cookie(default=None),
                   db: Session = Depends(get_db)) -> SessionView:
     if get_settings().auth_mode != "session":
         return SessionView(mode="header", user_id=None, created=False)
     uid = session_user_id(db, cne_session)
     if uid is not None and db.get(User, uid) is not None:
         return SessionView(mode="session", user_id=uid, created=False)
+    _check_create_rate_limit(request)
     user = User(name="사용자")
     db.add(user)
     db.flush()

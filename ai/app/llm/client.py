@@ -11,6 +11,7 @@ import copy
 import json
 import logging
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -249,6 +250,7 @@ class ExaoneApiClient:
 
     def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None, sleep=time.sleep):
         self.model = settings.exaone_api_model
+        self._lock = threading.Lock()
         self._keys = [k.strip() for k in settings.exaone_api_key.split(",") if k.strip()]
         self._k = 0  # 지금 쓰는 키(_keys 안 순서)
         self._key = self._keys[0] if self._keys else ""
@@ -264,46 +266,64 @@ class ExaoneApiClient:
         self.key_rejected = False  # 마지막 호출이 401(키가 틀렸거나 30일 유효기간이 지남) — /health로 운영 점검(#64 리뷰 1)
         self.retries = 0
 
-    def _body(self, system: str, user: str, schema: Any, effort: str | None = None) -> dict[str, Any]:
+    def _body(self, system: str, user: str, schema: Any, effort: str | None = None, *,
+              use_schema: bool | None = None) -> dict[str, Any]:
+        if use_schema is None:
+            with self._lock:
+                use_schema = self._schema_ok
         body: dict[str, Any] = {
             "model": self.model, "stream": False, "temperature": 0, "max_tokens": API_MAX_TOKENS,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
-        if effort := effort or self._effort:  # 호출마다 받은 강도가 먼저(AI-28 · AI-29), 없으면 EXAONE_REASONING_EFFORT
+        if effort := effort or self._effort:  # 호출마다 받은 강도가 먼저(AI-28 · AI-D24), 없으면 EXAONE_REASONING_EFFORT
             body["reasoning_effort"] = effort
-        if schema is not None and self._schema_ok:
+        if schema is not None and use_schema:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "strict": True, "schema": strict_schema(schema)}}
         return body
 
     def _read_limit(self, r: httpx.Response) -> None:
         if "x-day-rate-limit-remaining" in r.headers:
-            self.day_limit = {"limit": r.headers.get("x-day-rate-limit"), "remaining": r.headers.get("x-day-rate-limit-remaining")}
+            limit = {"limit": r.headers.get("x-day-rate-limit"), "remaining": r.headers.get("x-day-rate-limit-remaining")}
+            with self._lock:
+                self.day_limit = limit
 
-    def _next_key(self) -> bool:
+    def _next_key(self, failed_idx: int | None = None) -> bool:
         """다음 키로 넘긴다. 남은 키가 없으면 False. 키 값은 로그에 남기지 않는다(몇 번째인지만)."""
-        if self._k + 1 >= len(self._keys):
-            return False
-        self._k += 1
-        self._key = self._keys[self._k]
-        log.warning("엑사원 API 키 %d/%d로 넘김", self._k + 1, len(self._keys))
+        with self._lock:
+            if failed_idx is not None and self._k != failed_idx:
+                return True  # 다른 스레드가 이미 다음 키로 넘겼다 — 건너뛰지 않고 현재 키로 다시 시도
+            if self._k + 1 >= len(self._keys):
+                return False
+            self._k += 1
+            self._key = self._keys[self._k]
+            idx = self._k + 1
+        log.warning("엑사원 API 키 %d/%d로 넘김", idx, len(self._keys))
         return True
 
     accepts_timeout = True
     accepts_effort = True
 
     def _chat(self, system: str, user: str, schema: Any = None, timeout: float | None = None, effort: str | None = None) -> str:
-        if not self._key:
+        with self._lock:
+            has_key = bool(self._key)
+        if not has_key:
             raise LLMAuthError("엑사원 API 호출 실패: EXAONE_API_KEY 없음(.env)")
         limit = timeout or self._timeout  # 호출 전체 시간(대화형 LLM_TIMEOUT_S, 백그라운드는 Timed가 넘김)
         deadline = time.monotonic() + limit
         attempt = 0
         while True:
-            left = max(deadline - time.monotonic(), 1.0)
-            fut = _API_POOL.submit(self._http.post, "/chat/completions", json=self._body(system, user, schema, effort), timeout=left,
-                                   headers={"Authorization": f"Bearer {self._key}"})
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise LLMError(f"엑사원 API 호출 실패: 제한 시간 {limit:.0f}초 초과")
+            with self._lock:
+                key_idx, key, use_schema = self._k, self._key, self._schema_ok
+            body = self._body(system, user, schema, effort, use_schema=use_schema)
+            fut = _API_POOL.submit(self._http.post, "/chat/completions", json=body, timeout=left,
+                                   headers={"Authorization": f"Bearer {key}"})
             try:
                 r = fut.result(timeout=left)
             except FutureTimeout as e:  # 연결 · 응답 머리 · 본문 읽기 시간이 따로 세져 합이 제한 시간을 넘던 것(11-16 high 1회 1,409초)
+                fut.cancel()
                 raise LLMError(f"엑사원 API 호출 실패: 제한 시간 {limit:.0f}초 초과") from e
             except httpx.HTTPError as e:
                 raise LLMError(f"엑사원 API 호출 실패: {type(e).__name__}") from e
@@ -312,36 +332,42 @@ class ExaoneApiClient:
                 # 하루 한도 소진은 '이 응답의 남은 횟수가 0'일 때만 본다. 남은 횟수 머리글이 없을 때만 x-should-retry: false를 소진으로 읽는다.
                 # 한도가 남았는데 다시 부르지 말라고 하면(다른 이유의 거절) 소진이 아니라 실패로 끝낸다 — /health가 다음 성공 전까지
                 # '한도 소진'으로 잘못 보이지 않게(#64 리뷰 3)
-                left = r.headers.get("x-day-rate-limit-remaining")
+                rem = r.headers.get("x-day-rate-limit-remaining")
                 no_retry = r.headers.get("x-should-retry") == "false"
-                if left == "0" or (left is None and no_retry):
-                    if self._next_key():
+                if rem == "0" or (rem is None and no_retry):
+                    if self._next_key(key_idx):
                         continue
-                    self.quota_exhausted = True
-                    raise LLMQuotaError(f"엑사원 API 하루 호출 한도 소진(x-day-rate-limit {self.day_limit['limit']})")
+                    with self._lock:
+                        self.quota_exhausted = True
+                        day_limit_val = self.day_limit["limit"]
+                    raise LLMQuotaError(f"엑사원 API 하루 호출 한도 소진(x-day-rate-limit {day_limit_val})")
                 if no_retry:
-                    raise LLMError(f"엑사원 API 호출 실패: HTTP 429 다시 부르지 말라는 응답(하루 한도는 {left}회 남음)")
+                    raise LLMError(f"엑사원 API 호출 실패: HTTP 429 다시 부르지 말라는 응답(하루 한도는 {rem}회 남음)")
             if r.status_code in API_RETRY_STATUS:
                 attempt += 1
                 wait = r.headers.get("retry-after")
                 wait_s = min(float(wait), 30.0) if wait and wait.replace(".", "", 1).isdigit() else 3.0 * attempt
                 if attempt > 3 or time.monotonic() + wait_s >= deadline:
                     raise LLMError(f"엑사원 API 호출 실패: HTTP {r.status_code}(다시 부르기 {attempt - 1}회)")
-                self.retries += 1
+                with self._lock:
+                    self.retries += 1
                 self._sleep(wait_s)
                 continue
-            if r.status_code in (400, 422) and schema is not None and self._schema_ok:
-                self._schema_ok = False  # 이 클라이언트가 사는 동안 강제 없이. parse_json이 앞뒤 글을 걷어 낸다
+            if r.status_code in (400, 422) and schema is not None and use_schema:
+                with self._lock:
+                    self._schema_ok = False  # 이 클라이언트가 사는 동안 강제 없이. parse_json이 앞뒤 글을 걷어 낸다
                 continue
             if r.status_code == 401:
-                if self._next_key():
+                if self._next_key(key_idx):
                     continue
-                self.key_rejected = True
+                with self._lock:
+                    self.key_rejected = True
                 raise LLMAuthError("엑사원 API 호출 실패: 키 거절(HTTP 401) — 키가 틀렸거나 30일 유효기간이 지났다")
             if r.status_code != 200:
                 raise LLMError(f"엑사원 API 호출 실패: HTTP {r.status_code}")
-            self.quota_exhausted = False
-            self.key_rejected = False
+            with self._lock:
+                self.quota_exhausted = False
+                self.key_rejected = False
             try:
                 j = r.json()
                 choice = j["choices"][0]
@@ -349,8 +375,10 @@ class ExaoneApiClient:
             except (KeyError, IndexError, ValueError, TypeError, AttributeError) as e:
                 raise LLMError(f"엑사원 API 응답 형식 오류: {type(e).__name__}") from e
             u = j.get("usage") or {}
-            self.last_stats = {"prompt_tokens": u.get("prompt_tokens") or 0, "gen_tokens": u.get("completion_tokens") or 0,
-                               "reasoning_tokens": u.get("reasoning_tokens") or 0, "cost": 0.0}
+            stats = {"prompt_tokens": u.get("prompt_tokens") or 0, "gen_tokens": u.get("completion_tokens") or 0,
+                     "reasoning_tokens": u.get("reasoning_tokens") or 0, "cost": 0.0}
+            with self._lock:
+                self.last_stats = stats
             if not content:
                 raise LLMError(f"엑사원 API 빈 응답: finish={choice.get('finish_reason')}")
             return content
@@ -364,15 +392,21 @@ class ExaoneApiClient:
 
     def health(self) -> dict[str, Any]:
         """API를 부르지 않는다(하루 한도를 아낀다). 키가 있는지와 마지막 호출에서 본 하루 한도만 알린다."""
-        ready = bool(self._key) and not self.quota_exhausted and not self.key_rejected
+        with self._lock:
+            key = self._key
+            k = self._k
+            quota_exhausted = self.quota_exhausted
+            key_rejected = self.key_rejected
+            day_limit = dict(self.day_limit)
+        ready = bool(key) and not quota_exhausted and not key_rejected
         out: dict[str, Any] = {"reachable": None, "model_ready": ready, "backend": "exaone_api",
                                "version": f"엑사원 API {self.model}(추론 {self._effort or '기본 max'})",
-                               "day_limit": self.day_limit, "key": f"{self._k + 1}/{len(self._keys)}"}
-        if not self._key:
+                               "day_limit": day_limit, "key": f"{k + 1}/{len(self._keys)}"}
+        if not key:
             out["error"] = "EXAONE_API_KEY 없음"
-        elif self.key_rejected:
+        elif key_rejected:
             out["error"] = "키 거절(HTTP 401) — 키가 틀렸거나 30일 유효기간이 지남"
-        elif self.quota_exhausted:
+        elif quota_exhausted:
             out["error"] = "하루 호출 한도 소진"
         return out
 

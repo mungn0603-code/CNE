@@ -1,0 +1,75 @@
+# 로컬 재현용 Docker Compose — ai · backend · frontend(Caddy) 세 서비스를 한 번에 빌드 · 연결한다.
+# 실행: docker compose up --build   (브라우저: http://localhost:8080)
+# 엑사원 없이 띄우려면: LLM_ENABLED=false docker compose up --build
+services:
+  ai:
+    build:
+      context: ./ai
+      dockerfile: Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "8001"
+      LLM_BACKEND: ${LLM_BACKEND:-exaone_api}
+      LLM_ENABLED: ${LLM_ENABLED:-true}
+      EXAONE_API_KEY: ${EXAONE_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "8000"
+      AI_SERVICE_URL: http://ai:8001
+      DATABASE_URL: sqlite:////data/ax.db
+      APP_MODE: ${APP_MODE:-dev}
+      AUTH_MODE: ${AUTH_MODE:-header}
+      MAIL_SOURCE: ${MAIL_SOURCE:-dummy}
+      CLASSIFY_WORKER: ${CLASSIFY_WORKER:-1}
+      REMINDER_SCHEDULER: ${REMINDER_SCHEDULER:-1}
+    volumes:
+      - backend_data:/data
+    depends_on:
+      ai:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_MODE: http
+        VITE_USER_ID: ${VITE_USER_ID:-1}
+    environment:
+      PORT: "8080"
+      BACKEND_URL: http://backend:8000
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  backend_data:

@@ -1,7 +1,9 @@
 """backend 진입점. 실행: `uvicorn app.main:app --port 8000` (backend/ 폴더에서)."""
 from contextlib import asynccontextmanager
+import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from app.api import mails  # 메일 한 통 보기(#55 리뷰). 다른 PR들이 아래 import 줄 사이에 한 줄씩 더하므로, 겹치지 않게 맨 위에 둔다
 
@@ -17,6 +19,8 @@ from app.api import dashboard  # BE-3. 다른 PR이 위 import 줄을 고쳐도 
 from app.api import reminders  # BE-12 리마인더 · 알림 센터 · 브리핑. 다른 PR과 import 줄이 겹치지 않게 따로 둔다
 from app.api import settings as settings_api  # 설정(하루 요약 · 회고 시각, 11-14). 다른 PR과 import 줄이 겹치지 않게 따로 둔다
 from app.jobs import scheduler  # BE-12 리마인더 스케줄러
+
+logger = logging.getLogger("app.error")
 
 
 @asynccontextmanager
@@ -34,6 +38,22 @@ async def lifespan(_: FastAPI):
 request_id.setup_logging()
 app = FastAPI(title="ax-backend", version="0.1.0", lifespan=lifespan)
 request_id.install(app)  # X-Request-ID · 접근 로그(INF-12)
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+    rid = getattr(request.state, "request_id", None) or request_id.current_request_id()
+    token = request_id.request_id_var.set(rid)
+    try:
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    finally:
+        request_id.request_id_var.reset(token)
+    headers = {request_id.HEADER: rid} if rid and rid != request_id.NO_ID else {}
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "request_id": rid},
+        headers=headers,
+    )
 from app.api import demo  # noqa: E402  BE-14. 다른 PR이 고치는 import 블록 · 라우터 끝 줄과 겹치지 않게 여기 둔다
 demo.install(app)  # DEMO_TOOLS=true일 때만 /api/dev/clock(시간 이동). APP_MODE와 관계없다(BE-D23)
 app.include_router(health.router)

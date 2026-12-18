@@ -71,5 +71,52 @@ def test_bad_auth_mode_is_rejected(monkeypatch):
     from app.core.config import check_settings
     monkeypatch.setenv("AUTH_MODE", "cookie")
     monkeypatch.setenv("DEMO_SHARE_USER_ID", "x")
+    monkeypatch.setenv("SESSION_CREATE_RATE_LIMIT", "abc")
     errors = check_settings()
-    assert any(e.startswith("AUTH_MODE") for e in errors) and any(e.startswith("DEMO_SHARE_USER_ID") for e in errors)
+    assert any(e.startswith("AUTH_MODE") for e in errors)
+    assert any(e.startswith("DEMO_SHARE_USER_ID") for e in errors)
+    assert any(e.startswith("SESSION_CREATE_RATE_LIMIT") for e in errors)
+
+
+def test_session_create_rate_limit_blocks_excess_new_users_per_ip(db, session_mode, monkeypatch):
+    from app.api import session as session_api
+
+    monkeypatch.setenv("SESSION_CREATE_RATE_LIMIT", "2")
+    now = [1000.0]
+    monkeypatch.setattr(session_api.time, "monotonic", lambda: now[0])
+
+    ip1 = {"X-Forwarded-For": "192.0.2.10"}
+    ip2 = {"X-Forwarded-For": "198.51.100.20"}
+
+    with TestClient(app) as a, TestClient(app) as b, TestClient(app) as c, TestClient(app) as d:
+        r1 = a.post("/api/session", headers=ip1)
+        r2 = b.post("/api/session", headers=ip1)
+        assert r1.status_code == 200 and r1.json()["created"] is True
+        assert r2.status_code == 200 and r2.json()["created"] is True
+
+        # 같은 IP의 3번째 새 익명 세션은 429로 막힌다
+        r3 = c.post("/api/session", headers=ip1)
+        assert r3.status_code == 429 and int(r3.headers["Retry-After"]) >= 1
+
+        # 이미 쿠키가 있는 브라우저는 새 사용자를 만들지 않으므로 제한에 걸리지 않는다
+        again = a.post("/api/session", headers=ip1)
+        assert again.status_code == 200 and again.json()["created"] is False
+
+        # 다른 IP는 독립적으로 생성할 수 있다
+        other = d.post("/api/session", headers=ip2)
+        assert other.status_code == 200 and other.json()["created"] is True
+
+        # 60초 윈도우가 지나면 같은 IP도 다시 생성할 수 있다
+        now[0] += session_api.RATE_WINDOW_S + 1.0
+        after_window = c.post("/api/session", headers=ip1)
+        assert after_window.status_code == 200 and after_window.json()["created"] is True
+
+
+def test_session_create_rate_limit_zero_disables(db, session_mode, monkeypatch):
+    monkeypatch.setenv("SESSION_CREATE_RATE_LIMIT", "0")
+    ip = {"X-Forwarded-For": "203.0.113.5"}
+    for _ in range(5):
+        with TestClient(app) as c:
+            r = c.post("/api/session", headers=ip)
+            assert r.status_code == 200 and r.json()["created"] is True
+

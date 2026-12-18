@@ -16,6 +16,9 @@ from app.main import app  # noqa: E402
 @pytest.fixture
 def db():
     """테스트마다 빈 테이블에서 시작한다."""
+    from app.api.session import reset_rate_limit
+
+    reset_rate_limit()
     Base.metadata.drop_all(engine)
     init_db()
     session = SessionLocal()
@@ -23,6 +26,7 @@ def db():
         yield session
     finally:
         session.close()
+        reset_rate_limit()
 
 
 def _no_ai():
